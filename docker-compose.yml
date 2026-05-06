@@ -1,0 +1,63 @@
+version: "3.9"
+
+services:
+  prakshepan-nl2sql:
+    image: nl-to-sql:latest
+    container_name: nl-to-sql
+
+    # Uncomment if you want Docker to build locally
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+
+    ports:
+      - "8000:8000"
+
+    volumes:
+      - ./:/app
+
+    environment:
+      PYTHONUNBUFFERED: 1
+      PYTHONDONTWRITEBYTECODE: 1
+
+      # --------------------------------------------------
+      # External APIs
+      # --------------------------------------------------
+      OLLAMA_BASE_URL: "http://host.docker.internal:11434"
+      OPENAI_API_BASE: "http://host.docker.internal:8001/v1"
+      OPENAI_API_KEY: "EMPTY"
+
+      # --------------------------------------------------
+      # Remote DB Config
+      # --------------------------------------------------
+      USE_REMOTE_DB: "False"
+      REMOTE_DB_API_URL: "http://152.16.164.10/api/nlp/sql"
+
+      # --------------------------------------------------
+      # Dual Model Architecture
+      # --------------------------------------------------
+      REASONING_MODEL: "gpt_oss_120b:latest"
+      SQL_MODEL: "sqlcoder:15b"
+
+      FALLBACK_REASONING_MODEL: "llama3.1:8b"
+      FALLBACK_SQL_MODEL: "llama3.1:8b"
+
+      PRIMARY_MODEL: "llama3.1:8b"
+
+      # --------------------------------------------------
+      # Server Config
+      # --------------------------------------------------
+      HOST: "0.0.0.0"
+      PORT: "8000"
+
+    restart: unless-stopped
+
+    # Required on Linux for host access
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    command: >
+      uvicorn app:app
+      --host 0.0.0.0
+      --port 8000
+      --reload

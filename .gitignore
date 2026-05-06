@@ -1,0 +1,33 @@
+# ── Python ───────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+venv/
+.venv/
+*.egg
+
+# ── IDE ──────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ── Dev / Test Artifacts (NOT production) ────────
+dummy_data/
+temp.db
+server.log
+old-app.py
+prakshepan.tar
+make_csv.py
+gen_dummy_data.py
+test_data/
+test_results.txt
+test_e2e.py
+q_result.json
+data/experience_db.json
+data/query_logs/
+
+# ── OS ───────────────────────────────────────────
+.DS_Store
+Thumbs.db

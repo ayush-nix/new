@@ -10,7 +10,6 @@ class Config:
     OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     OPENAI_API_BASE = os.getenv("OPENAI_API_BASE", "http://localhost:8000/v1")
     OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "EMPTY")
-    USE_REMOTE_DB = os.getenv("USE_REMOTE_DB", "False").lower() in ("true", "1", "yes")
     REMOTE_DB_API_URL = os.getenv("REMOTE_DB_API_URL", "http://152.16.164.10/api/nlp/sql")
 
     # Dual-Model Architecture (DIN-SQL inspired):
@@ -54,6 +53,14 @@ class Config:
         "id", "prediction_date", "prediction", "landslide_probability",
         "state_id", "district_id", "tehsil_id", "location_id",
     ]
+
+    # ── Risk Classification Thresholds (DASHBOARD GROUND TRUTH) ─
+    # These MUST match the dashboard cutoffs exactly.
+    # All other files reference these — never hardcode thresholds elsewhere.
+    RISK_LOW_MAX = 0.55         # probability <= 0.55 → LOW Risk
+    RISK_MODERATE_MIN = 0.55    # probability > 0.55  → MODERATE Risk
+    RISK_MODERATE_MAX = 0.80    # probability < 0.80  → MODERATE Risk
+    RISK_HIGH_MIN = 0.80        # probability >= 0.80 → HIGH Risk
 
     # ── Multi-Table Schema ───────────────────────────────────────
     PRIMARY_TABLE = "prediction"

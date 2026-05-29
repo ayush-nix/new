@@ -1,7 +1,7 @@
 # Prakshepan — NL2SQL Intelligence Engine
 
-> **Production-grade Natural Language to SQL pipeline for the Sikkim Landslide Prediction Database.**
-> Converts plain-English questions into validated SQL, executes them against a remote PostgreSQL API, and returns well-formatted natural language answers.
+> **Production-grade Natural Language to SQL pipeline with conversational chatbot interface for the Sikkim Landslide Prediction Database.**
+> Converts plain-English questions into validated SQL, executes against a remote PostgreSQL API, and returns natural language answers with two-way conversation support.
 
 ---
 
@@ -10,43 +10,61 @@
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │                        User Question                            │
-│              "What is the landslide probability                 │
-│               in Gangtok on Christmas 2025?"                    │
+│            "What is the landslide probability in Gangtok?"      │
 └──────────────────────────┬──────────────────────────────────────┘
                            │
                            ▼
               ┌────────────────────────┐
-              │  Agent 1: Query        │ ← LLM Call (CoT Reasoning)
-              │  Understanding         │   Fuzzy geo-name matching
-              │  + Geo Hierarchy       │   Jaro-Winkler correction
+              │  Security Gate         │ ← SQL/Prompt injection check
+              │  (Input Guardrails)    │   Zero LLM cost
               └────────────┬───────────┘
                            │
-                           ▼
               ┌────────────────────────┐
-              │  Agent 2: SQL          │ ← LLM Call (Text-to-SQL)
-              │  Generator             │   Schema-aware prompting
-              │  (DIN-SQL Adaptive)    │   Column dictionary injection
+              │  Chatbot Layer         │ ← Session context, follow-ups,
+              │  (Intent Router)       │   clarification, out-of-scope
               └────────────┬───────────┘
                            │
-                           ▼
-              ┌────────────────────────┐
-              │  Remote SQL Executor   │ ← HTTP POST to DB API
-              │  152.16.164.10/api/    │   Returns JSON rows
-              │  nlp/sql               │
-              └────────────┬───────────┘
-                           │
-                           ▼
-              ┌────────────────────────┐
-              │  Agent 3: Answer       │ ← LLM Call (NL Synthesis)
-              │  Synthesizer           │   Converts rows → English
-              └────────────┬───────────┘
-                           │
-                           ▼
-              ┌────────────────────────┐
-              │   Natural Language     │
-              │   Response (JSON)      │
-              │   {"answer": "..."}    │
-              └────────────────────────┘
+        ┌──────── Is it a data query? ────────┐
+        │ NO                                   │ YES
+        ▼                                      ▼
+  Conversational                ┌────────────────────────┐
+  Response                      │  Agent 1: Query        │ ← LLM CoT Reasoning
+  (greeting, help,              │  Understanding         │   3-layer fuzzy geo
+  goodbye, etc.)                │  + Geo Correction      │   matcher
+                                └────────────┬───────────┘
+                                             │
+                                             ▼
+                                ┌────────────────────────┐
+                                │  Agent 2: SQL          │ ← LLM Text-to-SQL
+                                │  Generator             │   Schema-aware prompts
+                                │  (DIN-SQL Adaptive)    │   Column dictionary
+                                └────────────┬───────────┘
+                                             │
+                                             ▼
+                                ┌────────────────────────┐
+                                │  Remote SQL Executor   │ ← HTTP POST to DB API
+                                │  (Production DB)       │   Returns JSON rows
+                                └────────────┬───────────┘
+                                             │
+                                             ▼
+                                ┌────────────────────────┐
+                                │  Agent 3: Answer       │ ← LLM NL Synthesis
+                                │  Synthesizer           │   Risk labels, place
+                                │  + Risk Labels         │   names, percentages
+                                └────────────┬───────────┘
+                                             │
+                                             ▼
+                                ┌────────────────────────┐
+                                │  Chatbot Post-Process  │ ← Follow-up suggestions
+                                │  + Session Update      │   Entity tracking
+                                └────────────┬───────────┘
+                                             │
+                                             ▼
+                                ┌────────────────────────┐
+                                │   JSON Response        │
+                                │   { answer, session_id,│
+                                │     follow_up_suggest } │
+                                └────────────────────────┘
 ```
 
 ---
@@ -55,21 +73,102 @@
 
 ### `POST /api/query`
 
-The **single production endpoint**. Accepts a question, returns a natural language answer.
+**Single production endpoint.** Accepts a question, returns a natural language answer with conversation support.
 
 **Request:**
 ```json
 {
-  "query": "Show all landslide prone places in Gangtok district"
+  "query": "Show all landslide prone places in Gangtok district",
+  "session_id": "abc123"
 }
 ```
+
+> `session_id` is **optional**. Omit it for stateless queries. Include it to enable multi-turn conversation (follow-ups, context awareness).
 
 **Response:**
 ```json
 {
-  "answer": "Found 47 matching records in Gangtok district with landslide probability > 0.5. The highest risk tehsil is Chungthang with a probability of 0.94."
+  "answer": "Found 47 matching records in Gangtok district with landslide probability > 50%. The highest risk tehsil is Chungthang with 94.0% (HIGH Risk).",
+  "session_id": "abc123",
+  "follow_up_suggestions": [
+    "How about Namchi?",
+    "Which tehsil in Gangtok has the highest risk?"
+  ]
 }
 ```
+
+### `GET /health`
+
+Health check endpoint.
+
+```json
+{
+  "status": "ok",
+  "schema_loaded": true,
+  "active_sessions": 3
+}
+```
+
+---
+
+## Conversational Chatbot Layer
+
+The system handles two-way conversation naturally. The chatbot layer is a **pure overlay** — it never modifies the SQL pipeline.
+
+### Supported Intents
+
+| Intent | Example Input | Behavior |
+|---|---|---|
+| **Greeting** | "Hi", "Hello", "Namaste" | Welcome message + examples |
+| **Help** | "What can you do?" | Capabilities list |
+| **Identity** | "Who are you?" | System introduction |
+| **Thanks** | "Thank you", "Awesome!" | Acknowledgment |
+| **Goodbye** | "Bye", "See you" | Farewell message |
+| **Follow-up** | "What about Namchi?" | Inherits prior query context |
+| **Clarification** | "risk" (alone) | Asks for specifics |
+| **Corridor/Route** | "convoy from X to Y" | Graceful out-of-scope |
+| **Out-of-scope** | "Tell me a joke" | Redirects to landslide topics |
+| **Data Query** | Any landslide question | → SQL Pipeline |
+
+### Session & Follow-up Examples
+
+```
+User: "What is the landslide risk in Gangtok?"
+Bot:  "Gangtok district has 320 prediction records. Average probability is 67.2% (MODERATE Risk)..."
+      Suggestions: ["How about Namchi?", "Which tehsil has the highest risk?"]
+
+User: "What about Namchi?"              ← Follow-up detected
+Bot:  "Namchi has 245 records. Average probability is 58.3% (MODERATE Risk)..."
+
+User: "Thanks!"
+Bot:  "You're welcome! Feel free to ask more questions..."
+```
+
+---
+
+## Risk Classification
+
+Risk labels match the **production dashboard** exactly:
+
+| Risk Level | Probability Range | SQL Filter |
+|---|---|---|
+| **LOW** | ≤ 55% | `landslide_probability <= 0.55` |
+| **MODERATE** | 55% – 80% | `landslide_probability > 0.55 AND < 0.80` |
+| **HIGH** | ≥ 80% | `landslide_probability >= 0.80` |
+
+**Recognized synonyms:** "medium risk" = moderate, "dangerous"/"unsafe"/"critical" = high, "safe"/"no danger" = low.
+
+---
+
+## Fuzzy Place-Name Correction
+
+3-layer system for maximum reliability:
+
+1. **Hardcoded Aliases** — Instant lookup for common misspellings (e.g., `gnakgtok → gangtok`)
+2. **Jaro-Winkler** — Fuzzy matching with 0.78 threshold
+3. **Levenshtein Fallback** — Accepts matches with edit distance ≤ 2
+
+Supported regions: All Sikkim districts (Gangtok, Namchi, Mangan, Gyalshing, Pakyong, Soreng) and tehsils.
 
 ---
 
@@ -77,90 +176,57 @@ The **single production endpoint**. Accepts a question, returns a natural langua
 
 ```
 .
-├── app.py                          # FastAPI entrypoint (single /api/query route)
-├── config.py                       # All environment-based configuration
+├── app.py                          # FastAPI entrypoint + chatbot conversation layer
+├── config.py                       # Configuration (env-based, risk thresholds)
 ├── core/
-│   ├── query_understanding.py      # Agent 1 — NL parsing, geo hierarchy, fuzzy matching
-│   ├── sql_generator.py            # Agent 2 — LLM-powered SQL generation (DIN-SQL)
-│   ├── remote_sql_executor.py      # HTTP client for remote DB API execution
-│   ├── answer_synthesizer.py       # Agent 3 — LLM-powered NL answer synthesis
-│   └── column_sanitizer.py         # Deterministic column name correction
+│   ├── query_understanding.py      # Agent 1 — NL parsing, geo correction, fuzzy matching
+│   ├── sql_generator.py            # Agent 2 — LLM SQL generation (DIN-SQL adaptive)
+│   ├── remote_sql_executor.py      # HTTP client for remote DB API
+│   ├── answer_synthesizer.py       # Agent 3 — LLM NL synthesis + risk labels
+│   ├── session_manager.py          # Conversation context store + follow-up detection
+│   ├── input_guardrails.py         # SQL/prompt injection security gate
+│   └── column_sanitizer.py         # Column name correction (AST + fuzzy)
 ├── models/
-│   └── llm_manager.py              # Dual-model LLM manager (vLLM primary + Ollama fallback)
+│   └── llm_manager.py              # Dual-model LLM manager (vLLM + Ollama fallback)
 ├── utils/
-│   ├── domain_dictionary.py        # Landslide domain abbreviations & business terms
-│   ├── fuzzy_matcher.py            # Jaro-Winkler column/place-name matching
+│   ├── domain_dictionary.py        # Business terms, risk synonyms, abbreviations
+│   ├── fuzzy_matcher.py            # Jaro-Winkler + Levenshtein algorithms
 │   └── text_utils.py               # Tokenization & number extraction
 ├── data/
 │   └── column_metadata.json        # Schema metadata (loaded at startup)
-├── Dockerfile                      # Production container image
-├── docker-compose.yml              # Orchestration with env config
-├── requirements.txt                # Python dependencies
+├── static/
+│   └── index.html                  # Web UI
+├── Dockerfile
+├── docker-compose.yml
+├── requirements.txt
 └── README.md
-```
-
----
-
-## Key Features
-
-### Geo-Hierarchy Aware Querying
-The system understands the Sikkim geographic hierarchy: **State → District → Tehsil → Location Point**. When a user mentions "places in Gangtok", it automatically resolves Gangtok as a **district** and joins through `geo_districts` to fetch associated tehsils.
-
-### Fuzzy Place-Name Correction
-Misspelled place names (e.g., "gangtak" → "gangtok", "pakyang" → "pakyong") are automatically corrected using **Jaro-Winkler similarity** (threshold > 0.85) before SQL generation.
-
-### Dual-Model LLM Architecture
-| Role | Primary Model | Fallback Model |
-|---|---|---|
-| **Reasoning** (Query Understanding) | `gpt_oss_120b:latest` | `llama3.1:8b` |
-| **SQL Generation** | `sqlcoder:15b` | `llama3.1:8b` |
-
-The system attempts a **vLLM endpoint** first (`OPENAI_API_BASE`), then falls back to **local Ollama** automatically. Zero configuration needed.
-
-### Stateless Remote Execution
-All SQL queries are executed against the production database via a REST API (`POST http://152.16.164.10/api/nlp/sql`). No local database is required in production.
-
----
-
-## Database Schema
-
-The prediction database contains 5 tables with geographic foreign-key relationships:
-
-```sql
--- Primary data table (~700K rows)
-prediction (id, prediction_date, lat, lon, elevation, slope, aspect,
-            rainfall_1d, rainfall_3d, rainfall_7d, soil_moisture,
-            landslide_probability, prediction, risk_category,
-            state_id → geo_states.id,
-            district_id → geo_districts.id,
-            tehsil_id → geo_tehsils.id,
-            location_id → location_points.id)
-
--- Geographic lookup tables
-geo_states    (id, key, name)           -- e.g. "sikkim"
-geo_districts (id, key, name, state_id) -- e.g. "gangtok"
-geo_tehsils   (id, key, name, district_id) -- e.g. "chungthang"
-location_points (id, key, name, lat, lon, tehsil_id)
 ```
 
 ---
 
 ## Configuration
 
-All configuration is via **environment variables** (see `config.py`):
+All configuration via **environment variables** (see `config.py`):
 
 | Variable | Default | Description |
 |---|---|---|
-| `OPENAI_API_BASE` | `http://localhost:8000/v1` | vLLM endpoint URL |
-| `OPENAI_API_KEY` | `EMPTY` | API key for vLLM (not required for local) |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Fallback Ollama endpoint |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama LLM endpoint |
+| `OPENAI_API_BASE` | `http://localhost:8000/v1` | vLLM endpoint (GPU) |
 | `REMOTE_DB_API_URL` | `http://152.16.164.10/api/nlp/sql` | Production database API |
 | `REASONING_MODEL` | `gpt_oss_120b:latest` | Primary reasoning model |
-| `SQL_MODEL` | `sqlcoder:15b` | Primary SQL generation model |
+| `SQL_MODEL` | `llama3.1:8b` | SQL generation model |
 | `FALLBACK_REASONING_MODEL` | `llama3.1:8b` | Fallback reasoning model |
-| `FALLBACK_SQL_MODEL` | `llama3.1:8b` | Fallback SQL model |
 | `HOST` | `0.0.0.0` | Server bind address |
 | `PORT` | `8000` | Server port |
+
+### Risk Thresholds (in `config.py`)
+
+```python
+RISK_LOW_MAX = 0.55         # ≤ 55% → LOW
+RISK_MODERATE_MIN = 0.55    # > 55% → MODERATE
+RISK_MODERATE_MAX = 0.80    # < 80% → MODERATE
+RISK_HIGH_MIN = 0.80        # ≥ 80% → HIGH
+```
 
 ---
 
@@ -169,16 +235,9 @@ All configuration is via **environment variables** (see `config.py`):
 ### Docker (Recommended)
 
 ```bash
-# Build
 docker build -t prakshepan-nl2sql .
-
-# Run
 docker compose up -d
 ```
-
-The container exposes port `8000` and connects to:
-- **vLLM / Ollama** on the host machine for LLM inference
-- **Remote DB API** at `152.16.164.10` for SQL execution
 
 ### Local Development
 
@@ -189,22 +248,36 @@ uvicorn app:app --host 0.0.0.0 --port 8000
 
 ---
 
+## Security
+
+- **SQL Injection Detection** — Regex-based patterns block DROP, DELETE, UPDATE, UNION injection
+- **Prompt Injection Detection** — Blocks "ignore previous instructions", "you are now", etc.
+- **Input Sanitization** — Semicolons stripped, length limits enforced (500 chars)
+- **Read-Only Execution** — Only SELECT queries reach the database
+
+---
+
 ## Example Queries
 
-| Natural Language Input | Generated SQL |
+| Natural Language Input | Intent |
 |---|---|
-| _"What is the landslide probability in Gangtok on Christmas 2025?"_ | `SELECT p.landslide_probability FROM prediction p JOIN geo_districts gd ON p.district_id = gd.id WHERE gd.key = 'gangtok' AND p.prediction_date = '2025-12-25'` |
-| _"Show top 3 most dangerous tehsils in each district"_ | `SELECT gd.name AS district, gt.name AS tehsil, MAX(p.landslide_probability) ... GROUP BY ... ORDER BY ... LIMIT 3` |
-| _"Give me all tehsils under Pakyong having probability > 0.75"_ | `SELECT gt.name FROM prediction p JOIN geo_tehsils gt ON p.tehsil_id = gt.id JOIN geo_districts gd ON gt.district_id = gd.id WHERE gd.key = 'pakyong' AND p.landslide_probability > 0.75` |
+| _"What is the landslide probability in Gangtok?"_ | Data query → SQL pipeline |
+| _"Show me high risk areas in Sikkim"_ | Data query (risk = HIGH) |
+| _"How many moderate risk points in Namchi?"_ | Data query (risk = MODERATE) |
+| _"Compare risk between Gangtok and Mangan"_ | Data query (comparison) |
+| _"What about Pakyong?"_ | Follow-up (inherits prior context) |
+| _"Hi, what can you do?"_ | Greeting + Help |
+| _"Show me the route from Gangtok to Nathula"_ | Corridor (graceful out-of-scope) |
 
 ---
 
 ## Tech Stack
 
 - **Backend:** FastAPI + Uvicorn
-- **LLM Inference:** vLLM (GPU) / Ollama (CPU fallback)
+- **LLM Inference:** vLLM (GPU primary) / Ollama (CPU fallback)
 - **SQL Execution:** Remote REST API (PostgreSQL)
-- **NLP:** Jaro-Winkler fuzzy matching, Chain-of-Thought prompting
+- **NLP:** Jaro-Winkler + Levenshtein fuzzy matching, Chain-of-Thought prompting
+- **Security:** Deterministic input guardrails (zero LLM cost)
 - **Containerization:** Docker + Docker Compose
 
 ---

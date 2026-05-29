@@ -138,49 +138,29 @@ class LLMManager:
 
     async def generate(self, prompt: str, temperature: float = None,
                        num_ctx: int = None, model: str = None) -> str:
-        """Generate text from vLLM, falling back to Ollama on failure."""
+        """DIRECT hit to local Ollama. Bypasses vLLM bug."""
         model = model or self.reasoning_model
         temperature = temperature if temperature is not None else Config.SQL_TEMPERATURE
         num_ctx = num_ctx or Config.SQL_NUM_CTX
 
-        # --- Try vLLM (OpenAI-Compatible endpoint) first ---
-        try:
-            from langchain_openai import ChatOpenAI
-            llm = ChatOpenAI(
-                model=model,
-                openai_api_base=Config.OPENAI_API_BASE,
-                openai_api_key=Config.OPENAI_API_KEY,
-                temperature=temperature,
-                max_tokens=num_ctx,
-                max_retries=1,
-                request_timeout=120.0
-            )
-            response = await llm.ainvoke(prompt)
-            return response.content.strip()
-        except Exception as e:
-            logger.warning(f"vLLM API failed for {model} (Base: {Config.OPENAI_API_BASE}): {e}. Falling back to local Ollama.")
-
-        # --- Fallback to Local Ollama ---
         payload = {
             "model": model,
             "prompt": prompt,
             "stream": False,
-            "keep_alive": -1,
             "options": {
                 "temperature": temperature,
                 "num_ctx": num_ctx,
             }
         }
-
         try:
-            response = await self.async_client.post(
-                f"{self.base_url}/api/generate",
-                json=payload,
-                timeout=300.0,
-            )
-            response.raise_for_status()
-            data = response.json()
-            return data.get("response", "").strip()
+            import httpx
+            async with httpx.AsyncClient(timeout=600.0) as client:
+                resp = await client.post(
+                    f"{Config.OLLAMA_BASE_URL}/api/generate", 
+                    json=payload
+                )
+                resp.raise_for_status()
+                return resp.json().get("response", "").strip()
         except httpx.ConnectError:
             logger.error(f"Cannot connect to Ollama at {self.base_url}")
             raise ConnectionError(

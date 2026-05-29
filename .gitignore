@@ -31,3 +31,14 @@ data/query_logs/
 # ── OS ───────────────────────────────────────────
 .DS_Store
 Thumbs.db
+
+# ── Local Test Scripts & Logs ────────────────────
+test_round*.py
+test_complex_queries.py
+logs.txt
+output.txt
+queries.txt
+refrence.txt
+a.txt
+extracted_questions.json
+*.pdf

@@ -226,36 +226,66 @@ class QueryUnderstandingEngine:
         numbers = extract_numbers(query)
         detected_limit = numbers[0] if numbers else None
 
-        # 8.5 Geographic Auto-Correction (Fuzzy Matcher)
+        # 8.5 Geographic Auto-Correction (3-Layer Fuzzy Matcher)
+        # Layer 1: Hardcoded aliases for common misspellings that defeat Jaro-Winkler
+        GEO_ALIASES = {
+            "gnakgtok": "gangtok", "gnaktok": "gangtok", "gangtak": "gangtok",
+            "gangtk": "gangtok", "gagtok": "gangtok", "gangtook": "gangtok",
+            "namchhi": "namchi", "namchee": "namchi", "naamchi": "namchi",
+            "managn": "mangan", "mangn": "mangan", "managan": "mangan",
+            "pakyang": "pakyong", "pakyng": "pakyong", "pkyong": "pakyong",
+            "gyalshig": "gyalshing", "gyalshng": "gyalshing", "galshing": "gyalshing",
+            "sorng": "soreng", "sorang": "soreng",
+            "sikim": "sikkim", "sikkm": "sikkim", "sikhim": "sikkim",
+            "ranpo": "rangpo", "rangpoo": "rangpo",
+            "ravanglaa": "ravangla", "ravnagla": "ravangla",
+            "chungthan": "chungthang", "chungthag": "chungthang",
+            "lachn": "lachen", "lachenn": "lachen",
+            "nathla": "nathula", "nathulaa": "nathula",
+        }
         SPECIFIC_GEO_NAMES = [
             "sikkim", "gangtok", "namchi", "mangan", "gyalshing", "pakyong", "soreng",
             "west bengal", "himachal pradesh", "uttarakhand", "arunachal pradesh", "jammu", "kashmir",
             "ladakh", "assam", "meghalaya", "mizoram", "nagaland", "manipur", "tripura",
-            "rangpo", "ravangla", "yuksom", "chungthang", "lachen", "dzongu",
+            "rangpo", "ravangla", "yuksom", "chungthang", "lachen", "dzongu", "nathula",
         ]
-        from utils.fuzzy_matcher import jaro_winkler_similarity
+        from utils.fuzzy_matcher import jaro_winkler_similarity, levenshtein_distance
         
         words = expanded.split()
         for i in range(len(words)):
             clean_word = re.sub(r'[^\w\s]', '', words[i]).lower()
-            if len(clean_word) < 4: continue
+            if len(clean_word) < 3: continue
+            
+            # Layer 1: Exact alias lookup (instant, 100% reliable)
+            if clean_word in GEO_ALIASES:
+                corrected = GEO_ALIASES[clean_word]
+                logger.info(f"Agent 1: Alias-corrected '{clean_word}' -> '{corrected}'")
+                words[i] = corrected
+                continue
             
             best_match, best_score, is_bigram = None, 0, False
+            best_lev = 999
             for geo in SPECIFIC_GEO_NAMES:
                 geo_parts = geo.split()
                 if len(geo_parts) == 1:
                     score = jaro_winkler_similarity(clean_word, geo.lower())
+                    lev = levenshtein_distance(clean_word, geo.lower())
                     if score > best_score:
-                        best_match, best_score, is_bigram = geo, score, False
+                        best_match, best_score, is_bigram, best_lev = geo, score, False, lev
+                    elif lev < best_lev and lev <= 2:
+                        best_match, best_score, is_bigram, best_lev = geo, score, False, lev
                 elif len(geo_parts) == 2 and i < len(words) - 1:
                     clean_next = re.sub(r'[^\w\s]', '', words[i+1]).lower()
                     bigram = f"{clean_word} {clean_next}"
                     score = jaro_winkler_similarity(bigram, geo.lower())
                     if score > best_score:
                         best_match, best_score, is_bigram = geo, score, True
-                        
-            if best_score >= 0.88 and best_score < 1.0:
-                logger.info(f"Agent 1: Auto-corrected misspelled location -> '{best_match}' (score={best_score:.2f})")
+            
+            # Layer 2: Jaro-Winkler with lowered threshold (0.78)
+            # Layer 3: Levenshtein fallback (edit distance ≤ 2)
+            accepted = (best_score >= 0.78 and best_score < 1.0) or (best_lev <= 2 and len(clean_word) >= 4)
+            if accepted and best_match:
+                logger.info(f"Agent 1: Fuzzy-corrected '{clean_word}' -> '{best_match}' (jw={best_score:.2f}, lev={best_lev})")
                 if is_bigram:
                     words[i] = best_match.split()[0]
                     words[i+1] = best_match.split()[1]
@@ -606,12 +636,15 @@ class QueryUnderstandingEngine:
         hints = []
         
         SEMANTIC_HINTS = {
-            # Risk / Danger — map to landslide columns
-            "high risk": "'high risk' means: landslide_probability > 0.7 OR prediction = 1.",
-            "low risk": "'low risk' means: landslide_probability < 0.3 AND prediction = 0.",
-            "moderate risk": "'moderate risk' means: landslide_probability BETWEEN 0.4 AND 0.7.",
-            "extreme": "'extreme' means: landslide_probability > 0.9 AND prediction = 1.",
-            "dangerous": "'dangerous' means landslide_probability > 0.7 OR prediction = 1.",
+            # Risk / Danger — thresholds from Config (dashboard ground truth)
+            "high risk": f"'high risk' means: landslide_probability >= {Config.RISK_HIGH_MIN}.",
+            "low risk": f"'low risk' means: landslide_probability <= {Config.RISK_LOW_MAX}.",
+            "moderate risk": f"'moderate risk' means: landslide_probability > {Config.RISK_MODERATE_MIN} AND landslide_probability < {Config.RISK_MODERATE_MAX}.",
+            "medium risk": f"'medium risk' is same as moderate risk: landslide_probability > {Config.RISK_MODERATE_MIN} AND landslide_probability < {Config.RISK_MODERATE_MAX}.",
+            "extreme": f"'extreme' means: landslide_probability >= 0.9 AND prediction = 1.",
+            "dangerous": f"'dangerous' means landslide_probability >= {Config.RISK_HIGH_MIN}.",
+            "unsafe": f"'unsafe' means landslide_probability >= {Config.RISK_HIGH_MIN} OR prediction = 1.",
+            "critical": f"'critical' means landslide_probability >= {Config.RISK_HIGH_MIN}.",
             # Safety
             "safe": "'safe' means prediction = 0 OR landslide_probability < 0.3.",
             "stable": "'stable' means minimal change — look for low variation in values.",

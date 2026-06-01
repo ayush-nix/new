@@ -65,13 +65,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ── Core SQL Pipeline Components (UNTOUCHED) ─────────────────
+# ── Core SQL Pipeline Components ─────────────────────────────
 from core.remote_sql_executor import RemoteSQLExecutor
+from core.schema_pruner import SchemaPruner
+from core.experience_memory import experience_memory
 
 understanding_engine = QueryUnderstandingEngine()
 generator = SQLGenerator()
 remote_executor = RemoteSQLExecutor()
 synthesizer = AnswerSynthesizer()
+pruner = SchemaPruner()
 
 # ── Pre-warm model ───────────────────────────────────────────
 from models.llm_manager import llm_manager
@@ -338,7 +341,7 @@ async def query_endpoint(req: QueryRequest):
         logger.info(f"[{sid}] Follow-up ({follow_up['type']}): {question}")
         enriched_question = f"{question} {follow_up['enriched_context']}"
 
-    # ═══ LAYER 2: SQL PIPELINE (COMPLETELY UNTOUCHED) ═════════
+    # ═══ LAYER 2: SQL PIPELINE ═════════════════════════════════
     
     if not app_state["schema_loaded"]:
         raise HTTPException(500, "Schema metadata not loaded on startup")
@@ -347,12 +350,25 @@ async def query_endpoint(req: QueryRequest):
 
     # 2A. Query Understanding
     plan = await understanding_engine.understand(enriched_question)
-    
+
+    # 2A.5 Schema Pruning — select relevant columns for this query
+    pruned = pruner.prune(enriched_question, plan)
+    pruned_ddl = pruned["schema_ddl"]
+    pruned_names = pruned["selected_names"]
+
+    # 2A.6 Experience Memory — dormant (wire in after regression testing)
+    rlaif_rules = ""
+
+    # 2A.7 Complexity classification — adaptive prompt selection
+    complexity = understanding_engine.classify_complexity(
+        enriched_question, plan.get("intent_types", [])
+    )
+
     # 2B. SQL Generation
     gen_result = await generator.generate(
         original_query=enriched_question,
         resolved_question=plan.get("resolved_question", enriched_question),
-        schema_ddl=app_state["schema_ddl"],
+        schema_ddl=pruned_ddl,
         table_name="prediction",
         enum_values="",
         reasoning=plan.get("reasoning", ""),
@@ -362,18 +378,18 @@ async def query_endpoint(req: QueryRequest):
         group_by=plan.get("group_by"),
         order_by=plan.get("order_by"),
         limit=plan.get("limit"),
-        business_hints=[],
-        rlaif_rules=[],
-        valid_column_names=app_state["col_names"],
+        business_hints=plan.get("business_hints", []),
+        rlaif_rules=rlaif_rules,
+        valid_column_names=pruned_names,
         sample_rows=[],
         intent_types=plan.get("intent_types", []),
-        complexity="simple",
-        semantic_hints=[],
+        complexity=complexity,
+        semantic_hints=plan.get("semantic_conditions", []),
         column_metadata=app_state["column_metadata"],
         column_profiles={}
     )
     sql = gen_result["sql"]
-    logger.info(f"[{sid}] Generated SQL: {sql}")
+    logger.info(f"[{sid}] Generated SQL [{complexity}]: {sql}")
 
     # 2C. Execute SQL via Remote Database API
     exec_result = remote_executor.execute(sql)

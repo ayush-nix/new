@@ -212,7 +212,7 @@ def _pass3_schema(sql: str, primary_columns: set, all_columns: set,
         # Check and auto-fix column names
         # Geo table columns that are valid in JOINs
         GEO_COLUMNS = {'key', 'state_id', 'district_id', 'tehsil_id',
-                        'encrypted_lat', 'encrypted_lon', 'lat_hash', 'lon_hash',
+                        'encrypted_lat', 'encrypted_lon',
                         'polygon_wkt_enc'}
         for col_ref in parsed.find_all(exp.Column):
             col_name = col_ref.name

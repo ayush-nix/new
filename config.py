@@ -1,6 +1,6 @@
 """
-NL2SQL Trial 3 — Sikkim Landslide Prediction Configuration
-Air-gapped, read-only, zero network dependencies.
+NL2SQL Prakshepan — Landslide Prediction Configuration
+Air-gapped, read-only, zero network dependencies for production environment.
 """
 import os
 

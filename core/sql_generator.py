@@ -252,10 +252,52 @@ ORDER BY a.prediction_date""",
 
 
 class SQLGenerator:
-    """Agent 3: Complexity-adaptive SQL generation with anti-hallucination."""
+    """Agent 3: Complexity-adaptive SQL generation with schema-driven guardrails."""
 
     def __init__(self):
-        pass
+        """Load schema context for dynamic post-processing."""
+        self._valid_tables = set()
+        self._column_table_map = {}   # col_name_lower → table_name
+        self._join_map = {}           # (from_table, to_table) → (from_col, to_col)
+        self._geo_state_keys = set()  # populated if DB available
+
+        self._load_schema_context()
+
+    def _load_schema_context(self):
+        """Parse column_metadata.json to build schema maps used by the post-processor."""
+        import json, os
+        metadata_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "data", "column_metadata.json"
+        )
+        try:
+            with open(metadata_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+            # 1. Valid table names
+            self._valid_tables = set(t.lower() for t in data.get("tables", []))
+
+            # 2. Column → table ownership map
+            for col in data.get("columns", []):
+                name_lower = col["name"].lower()
+                table = col.get("table", "prediction")
+                # First table wins (prediction columns take priority)
+                if name_lower not in self._column_table_map:
+                    self._column_table_map[name_lower] = table
+
+            # 3. JOIN relationship map
+            for rel in data.get("join_relationships", []):
+                key = (rel["from_table"].lower(), rel["to_table"].lower())
+                self._join_map[key] = (rel["from_col"], rel["to_col"])
+
+            logger.info(
+                f"SQLGenerator schema loaded: {len(self._valid_tables)} tables, "
+                f"{len(self._column_table_map)} columns, {len(self._join_map)} joins"
+            )
+        except Exception as e:
+            logger.warning(f"Could not load schema context: {e}")
+            # Fallback hardcoded set for safety
+            self._valid_tables = {"prediction", "location_points", "geo_states", "geo_districts", "geo_tehsils"}
 
     async def generate(self, original_query: str, resolved_question: str,
                        schema_ddl: str, table_name: str,
@@ -821,315 +863,179 @@ class SQLGenerator:
     def _post_process_sql(self, sql: str, original_query: str) -> str:
         """
         Python-enforced guardrails applied AFTER the LLM generates SQL.
-        These fix known failure patterns that small LLMs (8B) cannot reliably avoid.
-        
-        Reference: Same approach as the medical NL2SQL production scrubber.
-        The LLM provides the structure; Python enforces correctness.
+        Schema-driven version: uses metadata maps to auto-correct tables, columns, and JOINs.
         """
         q_lower = original_query.lower()
 
-        # ── FIX 1: Hallucinated table names ──────────────────────
-        # The LLM sometimes invents table names like "Geography", "Geo", "states"
-        # The ONLY valid tables: prediction, location_points, geo_states, geo_districts, geo_tehsils
-        sql = re.sub(r'\bGeography\b', 'geo_states', sql, flags=re.IGNORECASE)
-        sql = re.sub(r'\bGeoStates\b', 'geo_states', sql)  # Q27: "GeoStates" hallucination
-        sql = re.sub(r'\bGeo_States\b', 'geo_states', sql)  # Q33: "Geo_States" case
-        sql = re.sub(r'\bGeo\b(?!_)', 'geo_states', sql)  # "Geo" alone, not "geo_districts"
-        sql = re.sub(r'(?<![\w\.])\bPrecipitation\b(?!\s*[=<>!])', 'prediction', sql)  # Q27: table "Precipitation" hallucination
-        sql = re.sub(r'\bgeo_lineaments\b', 'prediction', sql, flags=re.IGNORECASE)  # Q34: hallucinated table
-        sql = re.sub(r'\bstates\b(?!\.)(?!_)', 'geo_states', sql)  # bare "states" not "states."
-        sql = re.sub(r'\bdistricts\b(?!\.)(?!_)', 'geo_districts', sql)
-        sql = re.sub(r'\btehsils\b(?!\.)(?!_)', 'geo_tehsils', sql)
-        sql = re.sub(r'\bPrediction\b', 'prediction', sql)  # case-sensitive fix
-        sql = re.sub(r'\bMeteorological\b', 'prediction', sql, flags=re.IGNORECASE)  # Q112: Hallucinated table
-        sql = re.sub(r'\bmain_table\b', 'prediction', sql, flags=re.IGNORECASE)
-        sql = re.sub(r'\bDerived\b', 'prediction', sql, flags=re.IGNORECASE)
-        sql = re.sub(r'\bterrain\b', 'prediction', sql, flags=re.IGNORECASE)
-        logger.debug(f"Post-process [table names]: {sql[:80]}")
+        # ── FIX 1: Schema-driven table name sanitizer ──────────────
+        TABLE_ALIASES = {
+            'geography': 'geo_states', 'geostates': 'geo_states', 'geo_states': 'geo_states',
+            'geo': 'geo_states', 'states': 'geo_states', 'districts': 'geo_districts',
+            'tehsils': 'geo_tehsils', 'meteorological': 'prediction', 'main_table': 'prediction',
+            'derived': 'prediction', 'terrain': 'prediction', 'geo_lineaments': 'prediction',
+            'precipitation': 'prediction', 'root_zone_soil_moisture': 'prediction',
+            'surface_soil_moisture': 'prediction',
+        }
+        KNOWN_ALIASES = {'p', 'gd', 'gs', 'gt', 'lp', 'a', 'b', 'p1', 'p2', 't1', 't2', 'rzs', 'ss', 'sm'}
+        def _fix_table_ref(match):
+            keyword, table = match.group(1), match.group(2)
+            alias = match.group(3) or ''
+            t_lower = table.lower()
+            if t_lower in self._valid_tables:
+                return match.group(0)
+            if t_lower in TABLE_ALIASES:
+                fixed = TABLE_ALIASES[t_lower]
+                logger.debug(f"Post-process [table]: {table} -> {fixed}")
+                return f"{keyword} {fixed}{alias}"
+            if t_lower not in KNOWN_ALIASES and len(t_lower) > 2:
+                logger.debug(f"Post-process [table]: unknown '{table}' -> prediction")
+                return f"{keyword} prediction{alias}"
+            return match.group(0)
+            
+        sql = re.sub(
+            r'\b(FROM|JOIN)\s+(\w+)(\s+(?:AS\s+)?\w+)?(?=\s|$)',
+            _fix_table_ref, sql, flags=re.IGNORECASE
+        )
+        sql = re.sub(r'\bPrediction\b', 'prediction', sql)
 
         # ── FIX 2: Wrong probability thresholds ──────────────────
-        # Dashboard ground truth: LOW ≤0.55, MODERATE 0.55-0.80, HIGH ≥0.80
-        # The LLM commonly uses 0.5, 0.7, 0.75 — all wrong.
-        
         if any(kw in q_lower for kw in ['high risk', 'high-risk', 'dangerous', 'unsafe', 'critical']):
-            # "high risk" means >= 0.80, NOT > 0.5 or > 0.7 or > 0.75
-            sql = re.sub(
-                r'landslide_probability\s*>\s*0\.[0-7]\d*(?!\d)',
-                'landslide_probability >= 0.80', sql
-            )
-            sql = re.sub(
-                r'landslide_probability\s*>=\s*0\.[0-7]\d*(?!\d)',
-                'landslide_probability >= 0.80', sql
-            )
+            sql = re.sub(r'landslide_probability\s*>\s*0\.[0-7]\d*(?!\d)', 'landslide_probability >= 0.80', sql)
+            sql = re.sub(r'landslide_probability\s*>=\s*0\.[0-7]\d*(?!\d)', 'landslide_probability >= 0.80', sql)
         elif any(kw in q_lower for kw in ['moderate', 'medium risk', 'mid-level']):
-            # Moderate = > 0.55 AND < 0.80
-            sql = re.sub(
-                r'landslide_probability\s*>\s*0\.5(?:\d*)(?!\d)',
-                'landslide_probability > 0.55', sql
-            )
+            sql = re.sub(r'landslide_probability\s*>\s*0\.5(?:\d*)(?!\d)', 'landslide_probability > 0.55', sql)
         elif any(kw in q_lower for kw in ['elevated', 'risky', 'at risk']):
-            # Elevated = above low = > 0.55
-            sql = re.sub(
-                r'landslide_probability\s*>\s*0\.5(?!\d)',
-                'landslide_probability > 0.55', sql
-            )
+            sql = re.sub(r'landslide_probability\s*>\s*0\.5(?!\d)', 'landslide_probability > 0.55', sql)
 
         # ── FIX 2b: "low" probability threshold ──────────────────
-        # Q35: LLM writes "landslide_probability < 1" for "low" — meaningless.
-        # LOW risk = <= 0.55. Fix any threshold >= 0.9 that clearly means "low".
-        if any(kw in q_lower for kw in ['low risk', 'low probability', 'probability was low',
-                                         'probability low', 'was low']):
-            sql = re.sub(
-                r'landslide_probability\s*<\s*[1-9](?:\.0*)?(?!\d)',
-                'landslide_probability <= 0.55', sql
-            )
-            sql = re.sub(
-                r'landslide_probability\s*<=\s*[1-9](?:\.0*)?(?!\d)',
-                'landslide_probability <= 0.55', sql
-            )
+        if any(kw in q_lower for kw in ['low risk', 'low probability', 'probability was low', 'probability low', 'was low']):
+            sql = re.sub(r'landslide_probability\s*<\s*[1-9](?:\.0*)?(?!\d)', 'landslide_probability <= 0.55', sql)
+            sql = re.sub(r'landslide_probability\s*<=\s*[1-9](?:\.0*)?(?!\d)', 'landslide_probability <= 0.55', sql)
 
         # ── FIX 3: Wrong year hallucination ──────────────────────
-        # If the question mentions "December" without year, or mentions "2025",
-        # but the LLM generates 2022, 2023, 2024 → correct to 2025.
-        # The prediction dataset is December 2025.
         if 'december' in q_lower or 'christmas' in q_lower or '2025' in q_lower:
             sql = re.sub(r"'(202[0-4])-(12-\d{2})'", r"'2025-\2'", sql)
-            sql = re.sub(r"'(2022)-(12-\d{2})'", r"'2025-\2'", sql)  # explicit 2022 fix
+            sql = re.sub(r"'(2022)-(12-\d{2})'", r"'2025-\2'", sql)
 
-        # ── FIX 4: "North Sikkim" → Mangan district ──────────────
-        # North Sikkim is colloquially the Mangan district.
+        # ── FIX 4: "North Sikkim" -> Mangan district ──────────────
         if 'north sikkim' in q_lower:
-            # If LLM filtered by state 'sikkim', replace with district 'mangan'
             if "gs.key = 'sikkim'" in sql.lower() and 'geo_districts' not in sql.lower():
-                sql = sql.replace("geo_states gs ON p.state_id = gs.id", 
-                                  "geo_districts gd ON p.district_id = gd.id")
+                sql = sql.replace("geo_states gs ON p.state_id = gs.id", "geo_districts gd ON p.district_id = gd.id")
                 sql = re.sub(r"gs\.key\s*=\s*'sikkim'", "gd.key = 'mangan'", sql, flags=re.IGNORECASE)
 
         # ── FIX 5: Missing high-risk filter for "high prediction" ──
-        # "high landslide prediction" should filter prediction=1 AND landslide_probability >= 0.80
         if ('high' in q_lower and 'prediction' in q_lower) and 'landslide_probability' not in sql.lower():
             if 'WHERE' in sql.upper():
-                sql = re.sub(
-                    r'(WHERE\s+)',
-                    r'\1p.landslide_probability >= 0.80 AND p.prediction = 1 AND ',
-                    sql, count=1, flags=re.IGNORECASE
-                )
+                sql = re.sub(r'(WHERE\s+)', r'\1p.landslide_probability >= 0.80 AND p.prediction = 1 AND ', sql, count=1, flags=re.IGNORECASE)
 
-        # ── FIX 6: Bare "location_id" in JOINs when it doesn't exist ──
-        # prediction table HAS location_id (FK to location_points).
-        # But LLM sometimes invents p.location_id = lp.location_id (wrong direction).
-        # Correct: prediction.location_id = location_points.id
-        sql = re.sub(
-            r'lp\.location_id\s*=\s*p\.location_id',
-            'p.location_id = lp.id', sql, flags=re.IGNORECASE
-        )
+        # ── FIX 6: Bare "location_id" in JOINs ──
+        sql = re.sub(r'lp\.location_id\s*=\s*p\.location_id', 'p.location_id = lp.id', sql, flags=re.IGNORECASE)
 
-        # ── FIX 7: Double WHERE clause → merge with AND ──────────
-        # Q34: LLM sometimes writes "WHERE ... JOIN ... WHERE ..." which is invalid.
-        # Merge the second WHERE into AND.
-        where_count = len(re.findall(r'\bWHERE\b', sql, re.IGNORECASE))
-        if where_count > 1:
-            # Replace second and subsequent WHERE with AND
-            parts = re.split(r'\bWHERE\b', sql, flags=re.IGNORECASE)
-            if len(parts) > 2:
-                sql = parts[0] + 'WHERE' + ' AND '.join(parts[1:])
+        # ── FIX 7: Double WHERE clause -> AND ──────────
+        parts = re.split(r'\bWHERE\b', sql, flags=re.IGNORECASE)
+        if len(parts) > 2:
+            sql = parts[0] + 'WHERE' + ' AND '.join(parts[1:])
 
         # ── FIX 8: "very high precipitation" / "very low" thresholds ──
-        # Q32: LLM uses arbitrary low values. Domain-specific thresholds:
         if 'very high' in q_lower and 'precipitation' in q_lower:
-            # Very high daily precipitation = > 50mm (India Meteorological Dept standard)
-            sql = re.sub(
-                r'Daily_Precipitation\s*>\s*[0-9](?:\.\d+)?(?!\d)',
-                'Daily_Precipitation > 50', sql
-            )
+            sql = re.sub(r'Daily_Precipitation\s*>\s*[0-9](?:\.\d+)?(?!\d)', 'Daily_Precipitation > 50', sql)
         if 'very low' in q_lower and 'soil moisture' in q_lower:
-            # Very low surface soil moisture = below average
-            sql = re.sub(
-                r'Surface_Soil_Moisture\s*<\s*[0-9](?:\.\d+)?(?!\d)',
-                'Surface_Soil_Moisture < (SELECT AVG(Surface_Soil_Moisture) FROM prediction)', sql
-            )
+            sql = re.sub(r'Surface_Soil_Moisture\s*<\s*[0-9](?:\.\d+)?(?!\d)', 'Surface_Soil_Moisture < (SELECT AVG(Surface_Soil_Moisture) FROM prediction)', sql)
 
-        # ── FIX 9: Hallucinated column in JOIN (e.g., g.location_id) ──
-        # geo_states doesn't have location_id. Fix broken JOIN patterns.
-        sql = re.sub(
-            r'geo_states\s+\w+\s+ON\s+\w+\.location_id\s*=\s*\w+\.id',
-            'geo_states gs ON p.state_id = gs.id', sql, flags=re.IGNORECASE
-        )
-        sql = re.sub(
-            r'geo_states\s+\w+\s+ON\s+\w+\.location_id\s*=\s*\w+\.location_id',
-            'geo_states gs ON p.state_id = gs.id', sql, flags=re.IGNORECASE
-        )
+        # ── FIX 9: Hallucinated column in JOIN ──
+        sql = re.sub(r'geo_states\s+\w+\s+ON\s+\w+\.location_id\s*=\s*\w+\.id', 'geo_states gs ON p.state_id = gs.id', sql, flags=re.IGNORECASE)
+        sql = re.sub(r'geo_states\s+\w+\s+ON\s+\w+\.location_id\s*=\s*\w+\.location_id', 'geo_states gs ON p.state_id = gs.id', sql, flags=re.IGNORECASE)
 
-        # ── FIX 10: State name filtered on wrong table ──────────
-        # Q42, Q44, Q55, Q57, Q64: LLM writes gd.key = 'sikkim', gt.key = 'sikkim', or p.key = 'sikkim'
-        STATE_NAMES = {'sikkim', 'himachal_pradesh', 'uttarakhand', 'west_bengal',
-                       'arunachal_pradesh', 'jammu_and_kashmir', 'meghalaya', 'assam'}
+        # ── FIX 10: State name filtered on wrong table (Schema-driven) ──────────
+        STATE_NAMES = {'sikkim', 'himachal_pradesh', 'uttarakhand', 'west_bengal', 'arunachal_pradesh', 'jammu_and_kashmir', 'meghalaya', 'assam'}
         for state_name in STATE_NAMES:
             pattern = rf"\b(?:gd|gt|p|lp|g|s)\.(?:key|state_id|id|location_id)\s*=\s*'{state_name}'"
             if re.search(pattern, sql, re.IGNORECASE):
-                # Rewrite: add geo_states JOIN if missing, change filter to gs.key
                 if 'geo_states' not in sql.lower():
-                    # Add the geo_states JOIN before WHERE
-                    sql = re.sub(
-                        r'\b(WHERE)\b',
-                        f'JOIN geo_states gs ON p.state_id = gs.id \\1',
-                        sql, count=1, flags=re.IGNORECASE
-                    )
+                    sql = re.sub(r'\b(WHERE)\b', f'JOIN geo_states gs ON p.state_id = gs.id \1', sql, count=1, flags=re.IGNORECASE)
                 sql = re.sub(pattern, f"gs.key = '{state_name}'", sql, flags=re.IGNORECASE)
                 logger.debug(f"Post-process [FIX 10]: Rewrote wrong alias.key='{state_name}' to gs.key")
 
-        # ── FIX 11: Prediction columns referenced on location_points ──
-        # Q37: LLM writes lp.streampowerindex instead of p.streampowerindex.
-        # These columns exist ONLY on the prediction table, NOT location_points.
-        PREDICTION_ONLY_COLS = [
-            'streampowerindex', 'lineament', 'elevation', 'slope', 'aspect',
-            'flowaccumulation', 'plancurvature', 'profilecurvature',
-            'topographicwetnessindex', 'drainage_density', 'lithology',
-            'geomorphology', 'soiltexture', 'LULC', 'NDVI',
-            'Surface_Temperature_T2M', 'Daily_Precipitation', 'Relative_Humidity',
-            'Cumulative_Precipitation_3day', 'Cumulative_Precipitation_7day',
-            'Surface_Soil_Moisture', 'Root_Zone_Soil_Moisture',
-            'Daily_Evapotranspiration', 'seismic_pga', 'seismic_count',
-            'Daily_Wind_Speed', 'Mean_Sea_Level_Pressure', 'Total_Cloud_Cover',
-            'Max_Gust', 'Mean_Visibility', 'Daily_Snow', 'Lightning_Count',
-            'Mean_Boundary_Layer_Height', 'Mean_Fog_Cover', 'Mean_Surface_Pressure',
-            'Mean_Wind_Direction', 'Rainfall_Slope_Interaction',
-            'landslide_probability', 'prediction', 'prediction_date',
-            'Average_Relative_Humidity_3day', 'Average_Relative_Humidity_7day',
-            'Average_Evapotranspiration_7day', 'Average_Evapotranspiration_3day',
-            'Cumulative_Surface_Soil_Moisture_7day', 'Cumulative_Root_Zone_Soil_Moisture_7day',
-            'Cumulative_Surface_Soil_Moisture_3day', 'Cumulative_Root_Zone_Soil_Moisture_3day',
-            'Max_Cloud_Cover', 'Random_Cloud_Cover', 'Mean_Radar_Reflectivity',
-            'Mean_Surface_Wind_Speed', 'Mean_Cloud_Base_Height',
-        ]
-        for col in PREDICTION_ONLY_COLS:
-            # Fix lp.col → p.col, gt.col → p.col, gs.col → p.col, gd.col → p.col
-            for wrong_alias in ['lp', 'gt', 'gs', 'gd', 'g', 's', 'l']:
-                pattern = rf'\b{wrong_alias}\.{re.escape(col)}\b'
-                if re.search(pattern, sql):
-                    sql = re.sub(pattern, f'p.{col}', sql)
-                    logger.debug(f"Post-process [FIX 11]: Rewrote {wrong_alias}.{col} to p.{col}")
+        # ── FIX 11: Schema-driven wrong alias prefix replacement ──
+        # Replaces hardcoded PREDICTION_ONLY_COLS iteration
+        def _fix_alias_prefix(match):
+            alias, col = match.group(1), match.group(2)
+            c_lower = col.lower()
+            correct_table = self._column_table_map.get(c_lower)
+            if correct_table == 'prediction' and alias.lower() in {'lp', 'gt', 'gs', 'gd', 'g', 's', 'l', 'sm', 't', 'ss'}:
+                logger.debug(f"Post-process [FIX 11]: Rewrote {alias}.{col} to p.{col}")
+                return f"p.{col}"
+            return match.group(0)
+        
+        sql = re.sub(r'\b(\w+)\.([a-zA-Z_0-9]+)\b', _fix_alias_prefix, sql)
 
-        # ── FIX 12: "both" keyword with OR → AND ─────────────────
-        # Q43: "both temperature AND humidity were high" but LLM writes OR.
-        # When the question says "both", any top-level OR connecting the relevant
-        # conditions should be AND.
+        # ── FIX 12: "both" keyword with OR -> AND ─────────────────
         if 'both' in q_lower:
-            # Only fix OR that connects column conditions (not subqueries)
-            # Pattern: col1 > val1 OR col2 > val2 → col1 > val1 AND col2 > val2
-            sql = re.sub(
-                r'(\b(?:p\.)?\w+\s*[><=!]+\s*\d+(?:\.\d+)?)\s+OR\s+(\b(?:p\.)?\w+\s*[><=!]+\s*\d+(?:\.\d+)?)',
-                r'\1 AND \2', sql, flags=re.IGNORECASE
-            )
+            sql = re.sub(r'(\b(?:p\.)?\w+\s*[><=!]+\s*\d+(?:\.\d+)?)\s+OR\s+(\b(?:p\.)?\w+\s*[><=!]+\s*\d+(?:\.\d+)?)', r'\1 AND \2', sql, flags=re.IGNORECASE)
 
-        # ── FIX 13: Pressure unit conversion (hPa → Pa) ──────────
-        # Q46: Mean_Surface_Pressure and Mean_Sea_Level_Pressure are stored in Pascals.
-        # User says "910 hPa" → actual DB value is 91000 Pa.
-        # Detect small hPa-scale values (800-1100 range) and convert to Pa.
+        # ── FIX 13: Pressure unit conversion (hPa -> Pa) ──────────
         def _convert_pressure_hpa_to_pa(match):
-            col = match.group(1)
-            op = match.group(2)
-            val = float(match.group(3))
-            if 700 <= val <= 1100:  # hPa range — convert to Pa
+            col, op, val = match.group(1), match.group(2), float(match.group(3))
+            if 700 <= val <= 1100:
                 val_pa = int(val * 100)
-                logger.debug(f"Post-process [FIX 13]: {col} {op} {val} hPa → {val_pa} Pa")
                 return f"{col} {op} {val_pa}"
-            return match.group(0)  # Not in hPa range, leave alone
-
-        sql = re.sub(
-            r'(Mean_Surface_Pressure|Mean_Sea_Level_Pressure)\s*([<>=!]+)\s*(\d+(?:\.\d+)?)',
-            _convert_pressure_hpa_to_pa, sql
-        )
+            return match.group(0)
+        sql = re.sub(r'(Mean_Surface_Pressure|Mean_Sea_Level_Pressure)\s*([<>=!]+)\s*(\d+(?:\.\d+)?)', _convert_pressure_hpa_to_pa, sql)
 
         # ── FIX 14: Hallucinated p.key in SELECT ──────────
-        # Q53, Q57, Q67: prediction has no key column.
         sql = re.sub(r'\bp\.key\s+AS\s+tehsil\b', 'gt.key AS tehsil', sql, flags=re.IGNORECASE)
         sql = re.sub(r'\bp\.key\s+AS\s+district\b', 'gd.key AS district', sql, flags=re.IGNORECASE)
         sql = re.sub(r'\bp\.key\s+AS\s+state\b', 'gs.key AS state', sql, flags=re.IGNORECASE)
         sql = re.sub(r'\bp\.key\s+AS\s+location\b', 'lp.id AS location', sql, flags=re.IGNORECASE)
 
         # ── FIX 15: Broken subquery (FROM table AND ...) ──────────
-        # Q65, Q71, Q72, Q73, Q74: LLM writes "FROM geo_states AND key = 'sikkim'"
-        # Needs to be "FROM geo_states WHERE key = 'sikkim'"
-        sql = re.sub(
-            r'\b(FROM\s+[a-zA-Z_]+(?:\s+(?:AS\s+)?[a-zA-Z_]+)?)\s+AND\b',
-            r'\1 WHERE',
-            sql, flags=re.IGNORECASE
-        )
+        sql = re.sub(r'\b(FROM\s+[a-zA-Z_]+(?:\s+(?:AS\s+)?[a-zA-Z_]+)?)\s+AND\b', r'\1 WHERE', sql, flags=re.IGNORECASE)
         
         # ── FIX 16: String values for categorical columns ──────────
-        # Q72: soiltexture = 'category 1' instead of soiltexture = 1
-        sql = re.sub(
-            r'\b(soiltexture|geomorphology|lithology|LULC)\s*=\s*\'category\s+(\d+)\'',
-            r'\1 = \2',
-            sql, flags=re.IGNORECASE
-        )
+        sql = re.sub(r'\b(soiltexture|geomorphology|lithology|LULC)\s*=\s*\'category\s+(\d+)\'', r'\1 = \2', sql, flags=re.IGNORECASE)
         
         # ── FIX 17: Hardcoded state_id = 1 ──────────
-        # Q56: LLM assumes state_id = 1 for Sikkim
-        sql = re.sub(
-            r'\bstate_id\s*=\s*1\b',
-            r"state_id = (SELECT id FROM geo_states WHERE key = 'sikkim')",
-            sql, flags=re.IGNORECASE
-        )
+        sql = re.sub(r'\bstate_id\s*=\s*1\b', r"state_id = (SELECT id FROM geo_states WHERE key = 'sikkim')", sql, flags=re.IGNORECASE)
 
         # ── FIX 18: Hallucinated lat_hash / lon_hash ──────────
-        # Q85: LLM invents "lat_hash" and "lon_hash" instead of encrypted_lat / encrypted_lon
-        sql = re.sub(r'\blat_hash\b', 'encrypted_lat', sql, flags=re.IGNORECASE)
-        sql = re.sub(r'\blon_hash\b', 'encrypted_lon', sql, flags=re.IGNORECASE)
+        # Left for column_sanitizer
 
         # ── FIX 19: Unresolved `p.` in self-joins ──────────
-        # Q76: LLM uses `prediction p1 JOIN prediction p2` but leaves `p.` in the SELECT clause
         if re.search(r'\bprediction\s+p1\b', sql, re.IGNORECASE) and not re.search(r'\bprediction\s+p\b', sql, re.IGNORECASE):
             sql = re.sub(r'\bp\.', 'p1.', sql)
 
         # ── FIX 20: Python syntax (**) in SQL ──────────
-        # Q85: LLM writes `10**6` instead of `1000000`
         def _replace_power(match):
-            base = int(match.group(1))
-            exp = int(match.group(2))
+            base, exp = int(match.group(1)), int(match.group(2))
             return str(base ** exp)
         sql = re.sub(r'(\d+)\s*\*\*\s*(\d+)', _replace_power, sql)
 
         # ── FIX 21: Hallucinated LIMIT N ──────────
-        # Q94: LLM writes "LIMIT N" instead of a number
         sql = re.sub(r'\bLIMIT\s+N\b', 'LIMIT 1', sql, flags=re.IGNORECASE)
 
         # ── FIX 22: Unsupported VAR() function in SQLite ──────────
-        # Q99: LLM writes VAR(p.Daily_Precipitation)
-        # Variance formula: E(X^2) - (E(X))^2
         def _replace_var(match):
             col = match.group(1)
             return f"(AVG({col} * {col}) - AVG({col}) * AVG({col}))"
         sql = re.sub(r'\bVAR\s*\(\s*([\w\.]+)\s*\)', _replace_var, sql, flags=re.IGNORECASE)
 
-        # ── FIX 23: Wrong JOIN column for geo_states ──────────
-        # Q109: LLM writes ON p.state_id = g.state_id
-        sql = re.sub(r'ON\s+([a-zA-Z_]+\.)?state_id\s*=\s*([a-zA-Z_]+)\.state_id', r'ON \1state_id = \2.id', sql, flags=re.IGNORECASE)
-
-        # ── FIX 24: Hallucinated columns on geo_states ──────────
-        # Q11: LLM thinks geo_states has district_id, location_id, lat_hash
-        sql = re.sub(r'geo_states\s+([a-zA-Z_]+)\s+ON\s+([a-zA-Z_]+\.)?district_id\s*=\s*\1\.district_id', r'geo_districts \1 ON \2district_id = \1.id', sql, flags=re.IGNORECASE)
-
-        # ── FIX 25: Wrong JOIN column for geo_states (id = id) ──────────
-        # Q17: LLM writes ON p.id = g.id for geo_states
-        sql = re.sub(r'geo_states\s+([a-zA-Z_]+)\s+ON\s+p\.id\s*=\s*\1\.id', r'geo_states \1 ON p.state_id = \1.id', sql, flags=re.IGNORECASE)
-
-        # ── FIX 26: Unresolved table aliases (sm, t) ──────────
-        # Q30: LLM writes sm.Cumulative_Root_Zone_Soil_Moisture_7day and t.slope
-        sql = re.sub(r'\bsm\.', 'p.', sql, flags=re.IGNORECASE)
-        sql = re.sub(r'\bt\.', 'p.', sql, flags=re.IGNORECASE)
-
-        # ── FIX 27: Column names used as tables in JOINs ──────────
-        # Q33: LLM writes JOIN root_zone_soil_moisture rzs
-        sql = re.sub(r'\bJOIN\s+root_zone_soil_moisture\s+([a-zA-Z_]+)\s+ON\b', r'JOIN prediction \1 ON', sql, flags=re.IGNORECASE)
-        sql = re.sub(r'\bJOIN\s+surface_soil_moisture\s+([a-zA-Z_]+)\s+ON\b', r'JOIN prediction \1 ON', sql, flags=re.IGNORECASE)
-
-        # ── FIX 28: Hallucinated latitude/longitude columns ──────────
-        # Q39: LLM writes lp.latitude, lp.longitude
-        sql = re.sub(r'\blatitude\b', 'encrypted_lat', sql, flags=re.IGNORECASE)
-        sql = re.sub(r'\blongitude\b', 'encrypted_lon', sql, flags=re.IGNORECASE)
+        # ── FIX 23/24/25: Schema-driven wrong JOIN column auto-fix ──────────
+        # Replaces three hardcoded regex replacements
+        # Maps LLM hallucinated patterns back to expected join_relationships map
+        for key, (from_col, to_col) in self._join_map.items():
+            from_t, to_t = key
+            # Check if LLM generated something like: ON p.state_id = gs.state_id
+            wrong_pattern = rf"ON\s+(\w+\.)?{from_col}\s*=\s*(\w+)\.{from_col}"
+            
+            def _fix_join(match):
+                prefix1 = match.group(1) or ""
+                alias2 = match.group(2)
+                logger.debug(f"Post-process [JOIN]: Rewrote wrong join column to {to_col}")
+                return f"ON {prefix1}{from_col} = {alias2}.{to_col}"
+                
+            sql = re.sub(wrong_pattern, _fix_join, sql, flags=re.IGNORECASE)
 
         logger.debug(f"Post-process [final]: {sql[:120]}")
         return sql.strip()
+
 
